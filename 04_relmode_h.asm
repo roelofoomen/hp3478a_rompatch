@@ -5,15 +5,19 @@
 ;
 ; STATUS
 ;	- works on real metal !
-;	- signed math is sloppy and possibly buggy.
-;	- must not be used in auto-range mode (saved offset will be incorrect except on the initial range)
+;	- signed math reworked to use proper 10's complement (see shiftk_handler / render_hook)
+;	- relmode is refused while autoranging (the offset is only valid on the range it was taken on),
+;	  and any key press cancels it, so the range can't change from the front panel while active.
+;	  Range/function changes over HP-IB are not caught.
 ;
 ;Note : this must be loaded in the upper 4kB ROM bank, i.e. +0x1000.
-; This is taken care of via the .phex_args file by Make
+; This is taken care of via the .phex_args file by Make : the .hex already
+; contains the +0x1000 offset, so apply it with offset 0 :
 
-; srec_cat orig.bin -bin 04_relmode_h.hex -intel -offset 0x1000 -contradictory-bytes=warn -o patch04h.bin
-; or
-; ./patchrom.sh orig.bin 04_relmode_h.hex 0x1000 patched_04.bin
+; ./patchrom.sh orig.bin 04_relmode_h.hex 0 patched_04.bin
+; or manually, followed by ckfix to fix the ROM checksum :
+; srec_cat orig.bin -bin 04_relmode_h.hex -intel -contradictory-bytes=warn -o patch04h.bin -bin
+; ./ckfix patch04h.bin patched_04.bin
 ;
 ; modified opcodes :
 ; 1157,1158
@@ -32,11 +36,17 @@
 ;
 ; 4- patch into "key_found" to disable relative mode when any key is pressed.
 
-; it seems iRAM[39] contains just a sign flag, "99" for neg, "00" for pos. So we need
-; to handle this like the ROM does when adding the ADC reading to the cal offset?
+; Reading format (sign/magnitude) :
+;	iRAM[39] : sign, "99" for neg, "00" for pos
+;	iRAM[3A..3C] : 6-digit PBCD magnitude, MS byte first
+;	iRAM[3D] : flags (bit3 = overload, checked by render_reading right after our hook). Not touched.
+;
+; For the math, [sign, 3 magnitude bytes] is converted to a 4-byte (8-digit) 10's complement
+; number, like the ROM does with its 5-byte values (see @0F28, @0F3C). Since |value| < 10^6,
+; the top byte is always 00 or 99, and the difference (at most ~606240 counts) can't overflow.
 ;
 ; iRAM[60] & 0x01 : bitflag, 1 if relmode active
-; u8 *offs=&iRAM[61] : 4-byte PBCD offset
+; u8 *offs=&iRAM[61] : 4-byte PBCD offset, stored in 10's complement form
 ;
 
 	cpu 8039
@@ -136,25 +146,21 @@ set_relflag:
 	orl	a, #1
 	mov @r0, a
 
-	;copy the reading and 9's complement if required
+	;copy the reading including its sign byte : offs[0..3] = iRAM[39..3C]
 get_reading:
 	;there's no "memcpy" in this 4kB bank unfortunately.
 	mov	r0, #offs	;dest
-	mov	r1, #reading
-	mov	r2, #3
+	mov	r1, #reading_sign
+	mov	r2, #4
 cploop:
 	mov	a, @r1
 	mov @r0, a
 	inc	r0
 	inc r1
 	djnz	r2,cploop
-_cp_finished
-	;check sign of reading and fixup if negative
-	mov r0, #reading_sign
-	mov	a, @r0
-	jz	_shiftk_exit
-	mov	r0, #offs + 2
-	call	fixup
+	;convert to 10's complement
+	mov	r0, #offs
+	call	tocomp
 _shiftk_exit:
 	retr	;key handlers have a retr
 
@@ -170,16 +176,13 @@ render_hook:
 	jmp	render_continue
 
 do_relmode:
-;again, fixup reading if negative:
+	;reading -> 10's complement, in place in iRAM[39..3C]
 	mov	r0, #reading_sign
-	mov	a, @r0
-	jz	sub_offset
-	mov	r0, #reading + 2
-	call	fixup
+	call	tocomp
 ;also, doesn't seem to be a reusable "subtract_BCD" function in this 4kB bank.
-;Algo copied from @0F28
+;Algo copied from @0F28 : [39..3C] -= offs[0..3]
 sub_offset:
-	mov	r0, #reading + 3
+	mov	r0, #reading + 2
 	mov	r1, #offs + 3
 	mov	r2, #04H
 	clr	c
@@ -194,26 +197,48 @@ _subloop:
 	dec	r0
 	dec	r1
 	djnz	r2,_subloop
-;fixup as "9's complement" if result is negative
-	;after subloop, a=@[reading], and r0=&reading-1
-	jb7	sub_fixup
-	mov	@r0, #0
+	;after subloop, a = top byte (iRAM[39]) : 99 if result negative, 00 otherwise
+	jb7	sub_neg
 	jmp	render_continue
-sub_fixup
+sub_neg:
+	;back to sign/magnitude : negate all 4 bytes (top byte becomes 00), then set sign
+	mov	r0, #reading + 2
+	call	neg4
+	inc	r0	;neg4 leaves r0 = &reading_sign - 1
 	mov	@r0, #99H
-	mov	r0,#reading + 2
-	call	fixup
 	jmp	render_continue
 
-;9's complement. r0 points to end of value to be fixed
-fixup:
-	mov	r2,#3
-_fixloop:	mov	a,@r0
-	add	a,#66H
+;***************************************************
+;tocomp : convert sign/magnitude to 4-byte 10's complement, in place.
+; r0 points to the sign byte (00 / 99), followed by 3 PBCD magnitude bytes.
+; Positive : nothing to do. Negative : clear sign byte, then negate all 4 bytes,
+; so that "-0" correctly becomes 0.
+; clobbers a, r0, r2, c
+tocomp:
+	mov	a, @r0
+	jz	_neg4_ret
+	mov	@r0, #0
+	inc	r0
+	inc	r0
+	inc	r0
+	;fall through to neg4
+
+;neg4 : 4-byte 10's complement (0 - x) in place. r0 points to LS byte.
+; Same sequence as ROM @0F3C. On return, r0 points 4 bytes below the LS byte.
+; clobbers a, r0, r2, c
+neg4:
+	mov	r2, #4
+	clr	c
+_negloop:
+	mov	a, @r0
+	addc	a, #65H
 	cpl	a
-	mov	@r0,a
+	da	a
+	mov	@r0, a
+	cpl	c
 	dec	r0
-	djnz	r2,_fixloop
+	djnz	r2, _negloop
+_neg4_ret:
 	ret
 
 	org	0AFCh	;end of window
